@@ -101,26 +101,63 @@ const initGenesisBlock = async (): Promise<void> => {
             }
 
             let tempUnspentTxOuts: UnspentTxOut[] = [];
+            const validatedChain: Block[] = [];
+            let healed = false;
 
             for (const block of loadedChain) {
+                const prevBlock = validatedChain[validatedChain.length - 1];
+                const expectedIndex = validatedChain.length;
+
+                // Self-heal: an exact duplicate of the previous block can be
+                // persisted by a past append race; replaying it would count
+                // its outputs twice and corrupt the rebuilt UTXO set.
+                if (prevBlock && block.index === prevBlock.index && block.hash === prevBlock.hash) {
+                    console.warn('Skipping exact duplicate of block ' + block.index + ' in stored chain');
+                    healed = true;
+                    continue;
+                }
+
+                const structureOk = block.index === expectedIndex
+                    && block.previousHash === (prevBlock ? prevBlock.hash : '')
+                    && hashMatchesBlockContent(block)
+                    && getMerkleRoot(block.data) === block.merkleRoot;
+
+                if (!structureOk) {
+                    console.error('Corruption in stored chain at position ' + expectedIndex
+                        + ' (block index ' + block.index + '). Truncating here; node will resync from peers.');
+                    healed = true;
+                    break;
+                }
+
                 try {
                     const retVal = processTransactions(block.data, tempUnspentTxOuts, block.index);
                     if (retVal === null) {
-                        console.error(`FATAL ERROR: Block ${block.index} has invalid transactions.`);
-                        throw Error('Invalid transactions in stored blockchain block ' + block.index);
+                        console.error('Corruption: block ' + block.index + ' has invalid transactions. Truncating; node will resync from peers.');
+                        healed = true;
+                        break;
                     }
                     tempUnspentTxOuts = retVal;
+                    validatedChain.push(block);
                 } catch (err) {
-                    console.error(`FAILED to process block at index ${block.index}`);
-                    throw err;
+                    console.error('Corruption: failed to process block ' + block.index + '. Truncating; node will resync from peers. ' + err.message);
+                    healed = true;
+                    break;
                 }
             }
 
-            blockchain = loadedChain;
+            if (validatedChain.length === 0) {
+                throw new Error('Stored blockchain contains no valid blocks');
+            }
+
+            blockchain = validatedChain;
             setUnspentTxOuts(tempUnspentTxOuts);
             globalState = new State(unspentTxOuts);
             genesisBlock = blockchain[0];
             console.log('Blockchain loaded successfully. Height: ' + getLatestBlock().index);
+            if (healed) {
+                console.log('Persisting repaired blockchain file...');
+                await saveBlockchain(true);
+            }
             return;
         } catch (e) {
             console.error('****************************************************************');
@@ -183,8 +220,23 @@ const initGenesisBlock = async (): Promise<void> => {
 
 
 
-const saveBlockchain = async (force: boolean = false) => {
-    const currentHeight = getLatestBlock() ? getLatestBlock().index : 0;
+// Saves are serialized: concurrent callers would otherwise open parallel
+// write streams on the same .tmp file, interleave their output and persist
+// a corrupted chain.
+let saveQueue: Promise<void> = Promise.resolve();
+
+const saveBlockchain = (force: boolean = false): Promise<void> => {
+    const result = saveQueue.then(() => writeBlockchainFile(force));
+    saveQueue = result.then(() => undefined, () => undefined);
+    return result;
+};
+
+const writeBlockchainFile = async (force: boolean = false) => {
+    // Capture the array reference up front: replaceChain may swap `blockchain`
+    // mid-write, and iterating the live variable would splice two different
+    // chains into the file.
+    const chainToSave = blockchain;
+    const currentHeight = chainToSave.length > 0 ? chainToSave[chainToSave.length - 1].index : 0;
 
     // During sync, only save every N blocks to avoid I/O overload
     if (!force && isSyncing && (currentHeight - lastSaveHeight < BLOCKS_PER_SAVE_DURING_SYNC)) {
@@ -220,15 +272,15 @@ const saveBlockchain = async (force: boolean = false) => {
             });
 
             writeStream.write('[');
-            for (let i = 0; i < blockchain.length; i++) {
+            for (let i = 0; i < chainToSave.length; i++) {
                 // Yield to event loop every 500 blocks to prevent blocking the API
                 if (i > 0 && i % 500 === 0) {
                     await yieldToEventLoop();
                 }
                 
                 // Stringify individual blocks only, which is fast and small
-                writeStream.write(JSON.stringify(blockchain[i]));
-                if (i < blockchain.length - 1) {
+                writeStream.write(JSON.stringify(chainToSave[i]));
+                if (i < chainToSave.length - 1) {
                     writeStream.write(',');
                 }
             }
@@ -592,12 +644,29 @@ const isValidChain = async (blockchainToValidate: Block[]): Promise<UnspentTxOut
     return aUnspentTxOuts;
 };
 
-const addBlockToChain = async (newBlock: Block): Promise<boolean> => {
+// Block appends are serialized: the awaits inside the critical section let
+// concurrent handlers interleave, and two handlers validating the same block
+// before either pushes would append it twice — corrupting the persisted
+// chain and the UTXO replay on next startup.
+let addBlockQueue: Promise<boolean> = Promise.resolve(true);
+
+const addBlockToChain = (newBlock: Block): Promise<boolean> => {
+    const result = addBlockQueue.then(() => appendBlockToChain(newBlock));
+    addBlockQueue = result.then(() => true, () => true);
+    return result;
+};
+
+const appendBlockToChain = async (newBlock: Block): Promise<boolean> => {
     if (isValidNewBlock(newBlock, getLatestBlock())) {
         try {
             const currentState = new State(getUnspentTxOuts());
             const newState = await BlockExecutor.executeBlock(newBlock, currentState);
             const retVal = newState.getUnspentTxOuts();
+
+            const latest = getLatestBlock();
+            if (newBlock.index !== latest.index + 1 || newBlock.previousHash !== latest.hash) {
+                return false;
+            }
 
             blockchain.push(newBlock);
             setUnspentTxOuts(retVal);

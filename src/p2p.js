@@ -92,6 +92,7 @@ const initP2PServer = (p2pPort) => {
             const peerHeight = peerHeights.get(ws) || 0;
             if (peerHeight > latestIndex) {
                 console.log(`Active Sync: Local height ${latestIndex} < Peer height ${peerHeight}. Requesting blocks...`);
+                (0, blockchain_1.setIsSyncing)(true);
                 write(ws, queryBlockDataMsg(latestIndex + 1, 200));
             }
             else {
@@ -365,11 +366,13 @@ const handleBlockDataResponse = async (receivedBlocks, ws) => {
         }
         console.log(`Sync continued: ${latestHeight} / ${peerHeight}. Requesting next chunk...`);
         const nextChunkSize = 200; // Increased chunk size for faster sync
+        (0, blockchain_1.setIsSyncing)(true);
         write(ws, queryBlockDataMsg(latestHeight + 1, nextChunkSize));
     }
     else {
         console.log(`Sync finished or caught up with peer at height ${latestHeight}.`);
         await (0, blockchain_1.saveBlockchain)(true);
+        (0, blockchain_1.setIsSyncing)(false);
     }
 };
 const handleBlockchainResponse = async (receivedBlocks, ws) => {
@@ -405,6 +408,7 @@ const handleBlockchainResponse = async (receivedBlocks, ws) => {
         else if (receivedBlocks.length === 1) {
             console.log('We have to query the chain from our peer');
             // If we received a single block that is ahead but doesn't link, we need to sync from our current height + 1
+            (0, blockchain_1.setIsSyncing)(true);
             write(ws, queryBlockDataMsg(latestBlockHeld.index + 1, 50));
         }
         else {
@@ -413,6 +417,7 @@ const handleBlockchainResponse = async (receivedBlocks, ws) => {
             // Trust our batch logic for sync. If the peer sends us a full chain, we might want to ignore it 
             // if we are using batch sync, OR we can try to replace if valid (but replaceChain is heavy).
             // Better to trigger batch sync.
+            (0, blockchain_1.setIsSyncing)(true);
             write(ws, queryBlockDataMsg(latestBlockHeld.index + 1, 50));
         }
     }
@@ -436,6 +441,7 @@ const handleBinHeadersResponse = async (receivedHeaders, ws) => {
         // If the peer's latest header is greater than our current height, we might be behind.
         // We use `currentHeight` here to ensure we're always comparing against the most up-to-date chain height.
         console.log(`Peer has better chain (height ${latestHeader.index}). Starting batch sync from ${currentHeight + 1}`);
+        (0, blockchain_1.setIsSyncing)(true);
         write(ws, queryBlockDataMsg(currentHeight + 1, 200));
     }
 };
