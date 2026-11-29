@@ -7,8 +7,11 @@ services:
     deploy:
       resources:
         limits:
+          # Kept well under the 4G WSL VM so a runaway node is OOM-killed and
+          # cleanly restarted instead of starving the kernel into ENOMEM and
+          # leaving a zombie process whose HTTP listener is dead.
           cpus: '4.0'
-          memory: 4G
+          memory: 1800M
     logging:
       driver: json-file
       options:
@@ -38,7 +41,7 @@ services:
       resources:
         limits:
           cpus: '2.0'
-          memory: 2G
+          memory: 1200M
     logging:
       driver: json-file
       options:
@@ -68,7 +71,7 @@ services:
       resources:
         limits:
           cpus: '2.0'
-          memory: 2G
+          memory: 1200M
     logging:
       driver: json-file
       options:

@@ -657,6 +657,10 @@ const addBlockToChain = (newBlock: Block): Promise<boolean> => {
 };
 
 const appendBlockToChain = async (newBlock: Block): Promise<boolean> => {
+    // Yield so the HTTP listener and timers get scheduled between blocks —
+    // the synchronous ML-DSA verification below starves the event loop for
+    // seconds during p2p sync otherwise (API becomes unreachable).
+    await yieldToEventLoop();
     if (isValidNewBlock(newBlock, getLatestBlock())) {
         try {
             const currentState = new State(getUnspentTxOuts());
