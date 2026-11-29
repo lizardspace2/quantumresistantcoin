@@ -1,0 +1,10 @@
+node_modules
+data
+data-explorer
+data-standard
+data-public
+node/wallet
+node/wallet-standard
+node/wallet-public
+.git
+*.log
