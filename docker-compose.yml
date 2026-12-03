@@ -118,6 +118,30 @@ services:
     networks:
       - quantix-universal-net
 
+  # Second connection to the SAME named tunnel — redundant edge sessions
+  # so a dropped cloudflared doesn't 530 the node/explorer endpoints.
+  cloudflared-2:
+    image: cloudflare/cloudflared:latest
+    container_name: quantix-tunnel-2
+    restart: always
+    deploy:
+      resources:
+        limits:
+          cpus: '0.5'
+          memory: 256M
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "2"
+    environment:
+      - TUNNEL_TOKEN=${CLOUDFLARE_TUNNEL_TOKEN}
+    command: tunnel run
+    volumes:
+      - ./cloudflared/config.yaml:/etc/cloudflared/config.yaml:ro
+    networks:
+      - quantix-universal-net
+
 networks:
   quantix-universal-net:
     external: true
