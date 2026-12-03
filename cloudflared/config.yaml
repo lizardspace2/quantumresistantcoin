@@ -1,3 +1,6 @@
+protocol: http2
+loglevel: warn
+
 # Cloudflare Tunnel Configuration
 # This file defines how incoming traffic from Cloudflare is routed to your Docker containers.
 
