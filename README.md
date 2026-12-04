@@ -14,8 +14,6 @@ PoS lottery, difficulty adjustment, P2P sync and signed snapshots.
 ❓ **[FAQ.md](FAQ.md)** — questions & answers: quantum resistance, mining,
 snapshots, mobile nodes, troubleshooting.
 
-**🌐 Official Webapp:** [www.quantumresistantcoin.com](https://www.quantumresistantcoin.com)
-
 ## ⚡ Run a node (Docker)
 
 Requires [Docker](https://www.docker.com/products/docker-desktop/). One command — no repo clone, no build:
