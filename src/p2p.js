@@ -13,6 +13,40 @@ const sockets = [];
 const knownPeers = new Set();
 const pendingPeers = new Set();
 const peerHeights = new Map();
+// Only one block-data request may be outstanding at a time. Previously the
+// active-sync loop and several response handlers could each request overlapping
+// chunks; those chunks were then processed concurrently, so later blocks were
+// appended before earlier ones and the node looped on "invalid index" while
+// burning CPU/RAM.
+const SYNC_REQUEST_TIMEOUT_MS = 90000;
+let blockDataRequestPeer = null;
+let blockDataRequestStartedAt = 0;
+let blockDataJobs = 0;
+let blockDataProcessingQueue = Promise.resolve();
+const hasBlockDataRequestInFlight = () => {
+    if (!blockDataRequestPeer)
+        return false;
+    if (Date.now() - blockDataRequestStartedAt < SYNC_REQUEST_TIMEOUT_MS)
+        return true;
+    console.log('Block data request timed out — allowing sync retry');
+    blockDataRequestPeer = null;
+    return false;
+};
+const requestBlockData = (ws, fromIndex, limit, continueCurrentSync = false) => {
+    if (ws.readyState !== ws_1.default.OPEN || hasBlockDataRequestInFlight() || (!continueCurrentSync && blockDataJobs > 0)) {
+        return false;
+    }
+    blockDataRequestPeer = ws;
+    blockDataRequestStartedAt = Date.now();
+    (0, blockchain_1.setIsSyncing)(true);
+    write(ws, queryBlockDataMsg(fromIndex, limit));
+    return true;
+};
+const clearBlockDataRequest = (ws) => {
+    if (blockDataRequestPeer === ws) {
+        blockDataRequestPeer = null;
+    }
+};
 const MAX_SOCKETS = 32;
 /**
  * Normalized peer identity ("host:port") — ws normalizes socket.url to
@@ -91,9 +125,9 @@ const initP2PServer = (p2pPort) => {
         sockets.forEach(ws => {
             const peerHeight = peerHeights.get(ws) || 0;
             if (peerHeight > latestIndex) {
-                console.log(`Active Sync: Local height ${latestIndex} < Peer height ${peerHeight}. Requesting blocks...`);
-                (0, blockchain_1.setIsSyncing)(true);
-                write(ws, queryBlockDataMsg(latestIndex + 1, 200));
+                if (requestBlockData(ws, latestIndex + 1, 200)) {
+                    console.log(`Active Sync: Local height ${latestIndex} < Peer height ${peerHeight}. Requesting blocks...`);
+                }
             }
             else {
                 // Or just ping to check if they have new stuff (optional, but good for liveness)
@@ -279,17 +313,17 @@ const responseHeadersMsg = () => {
     };
 };
 const initErrorHandler = (ws) => {
-    const closeConnection = (myWs) => {
-        console.log('connection failed to peer: ' + myWs.url);
-        sockets.splice(sockets.indexOf(myWs), 1);
-    };
     ws.on('close', () => closeConnection(ws));
     ws.on('error', () => closeConnection(ws));
 };
 const closeConnection = (myWs) => {
     console.log('connection failed to peer: ' + myWs.url);
-    sockets.splice(sockets.indexOf(myWs), 1);
+    const socketIndex = sockets.indexOf(myWs);
+    if (socketIndex >= 0) {
+        sockets.splice(socketIndex, 1);
+    }
     peerHeights.delete(myWs);
+    clearBlockDataRequest(myWs);
 };
 const banPeer = (ws, reason) => {
     const ip = ws._socket.remoteAddress;
@@ -309,9 +343,10 @@ const punishPeer = (ws, penaltyType) => {
         ws.close();
     }
 };
-const handleBlockDataResponse = async (receivedBlocks, ws) => {
+const processBlockDataResponse = async (receivedBlocks, ws) => {
     if (receivedBlocks.length === 0) {
         console.log('Received block data size of 0. Peer might be at same height or has different chain.');
+        (0, blockchain_1.setIsSyncing)(false);
         return;
     }
     // Sort just in case
@@ -366,14 +401,33 @@ const handleBlockDataResponse = async (receivedBlocks, ws) => {
         }
         console.log(`Sync continued: ${latestHeight} / ${peerHeight}. Requesting next chunk...`);
         const nextChunkSize = 200; // Increased chunk size for faster sync
-        (0, blockchain_1.setIsSyncing)(true);
-        write(ws, queryBlockDataMsg(latestHeight + 1, nextChunkSize));
+        requestBlockData(ws, latestHeight + 1, nextChunkSize, true);
     }
     else {
         console.log(`Sync finished or caught up with peer at height ${latestHeight}.`);
-        await (0, blockchain_1.saveBlockchain)(true);
+        await (0, blockchain_1.saveBlockchain)();
+        (0, blockchain_1.persistStateCache)();
         (0, blockchain_1.setIsSyncing)(false);
     }
+};
+// Serialize chunk processing itself as well as block appends. websocket
+// 'message' events do not await async handlers; without this queue two chunks
+// can still interleave when a peer answers an old or duplicated request.
+const handleBlockDataResponse = (receivedBlocks, ws) => {
+    clearBlockDataRequest(ws);
+    blockDataJobs++;
+    const process = async () => {
+        try {
+            await processBlockDataResponse(receivedBlocks, ws);
+        }
+        catch (e) {
+            console.log(`Error processing block data chunk: ${e.message}`);
+        }
+        finally {
+            blockDataJobs--;
+        }
+    };
+    blockDataProcessingQueue = blockDataProcessingQueue.then(process, process);
 };
 const handleBlockchainResponse = async (receivedBlocks, ws) => {
     if (receivedBlocks.length === 0) {
@@ -408,8 +462,7 @@ const handleBlockchainResponse = async (receivedBlocks, ws) => {
         else if (receivedBlocks.length === 1) {
             console.log('We have to query the chain from our peer');
             // If we received a single block that is ahead but doesn't link, we need to sync from our current height + 1
-            (0, blockchain_1.setIsSyncing)(true);
-            write(ws, queryBlockDataMsg(latestBlockHeld.index + 1, 50));
+            requestBlockData(ws, latestBlockHeld.index + 1, 50);
         }
         else {
             console.log('Received blockchain is longer than current blockchain');
@@ -417,8 +470,7 @@ const handleBlockchainResponse = async (receivedBlocks, ws) => {
             // Trust our batch logic for sync. If the peer sends us a full chain, we might want to ignore it 
             // if we are using batch sync, OR we can try to replace if valid (but replaceChain is heavy).
             // Better to trigger batch sync.
-            (0, blockchain_1.setIsSyncing)(true);
-            write(ws, queryBlockDataMsg(latestBlockHeld.index + 1, 50));
+            requestBlockData(ws, latestBlockHeld.index + 1, 50);
         }
     }
     else {
@@ -441,8 +493,7 @@ const handleBinHeadersResponse = async (receivedHeaders, ws) => {
         // If the peer's latest header is greater than our current height, we might be behind.
         // We use `currentHeight` here to ensure we're always comparing against the most up-to-date chain height.
         console.log(`Peer has better chain (height ${latestHeader.index}). Starting batch sync from ${currentHeight + 1}`);
-        (0, blockchain_1.setIsSyncing)(true);
-        write(ws, queryBlockDataMsg(currentHeight + 1, 200));
+        requestBlockData(ws, currentHeight + 1, 200);
     }
 };
 const broadcastLatest = () => {

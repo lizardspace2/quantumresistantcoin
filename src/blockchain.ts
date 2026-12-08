@@ -17,6 +17,7 @@
  * Based on work by Sandoche Adittane and Lauri Hartikka.
  */
 import * as CryptoJS from 'crypto-js';
+import * as crypto from 'crypto';
 // import * as _ from 'lodash';
 import * as fs from 'fs';
 import { broadcastLatest, broadCastTransactionPool } from './p2p';
@@ -67,6 +68,8 @@ const mintingWithoutCoinIndex = 1000000;
 const DATA_DIR = 'data';
 const BLOCKCHAIN_FILE = 'data/blockchain.json';
 const BLOCKCHAIN_FILE_TMP = 'data/blockchain.json.tmp';
+const BLOCKCHAIN_TAIL_FILE = 'data/blockchain_tail.log';
+const BLOCKCHAIN_TAIL_FILE_TMP = 'data/blockchain_tail.log.tmp';
 
 let blockchain: Block[] = [];
 
@@ -75,6 +78,101 @@ let unspentTxOuts: UnspentTxOut[] = [];
 let lastSaveHeight: number = 0;
 let cachedTotalSupply: number = 0;
 const BLOCKS_PER_SAVE_DURING_SYNC = 1000;
+
+// --- UTXO state cache -------------------------------------------------------
+// Replaying every transaction since genesis to rebuild the UTXO set takes
+// 20-40 minutes on restart (ML-DSA verification + quadratic UTXO scans).
+// Blocks already validated in a previous run are not re-validated: the UTXO
+// set is persisted and only blocks added since the cache are replayed.
+const STATE_CACHE_FILE = 'data/state_cache.json';
+
+const writeStateCache = (height: number, tipHash: string, utxos: UnspentTxOut[]): void => {
+    try {
+        // Addresses repeat massively across UTXOs (mining rewards) — store
+        // them once in a table and reference by index to keep the file small.
+        const addrTable: string[] = [];
+        const addrIndex = new Map<string, number>();
+        const packed = utxos.map((u) => {
+            let ai = addrIndex.get(u.address);
+            if (ai === undefined) { ai = addrTable.length; addrTable.push(u.address); addrIndex.set(u.address, ai); }
+            return [u.txOutId, u.txOutIndex, ai, u.amount];
+        });
+        fs.writeFileSync(STATE_CACHE_FILE + '.tmp', JSON.stringify({ height, tipHash, addrs: addrTable, utxos: packed }));
+        fs.renameSync(STATE_CACHE_FILE + '.tmp', STATE_CACHE_FILE);
+    } catch (e) {
+        console.log('state cache write failed (non-fatal): ' + (e as any).message);
+    }
+};
+
+const readStateCache = (): { height: number; tipHash: string; utxos: UnspentTxOut[] } | null => {
+    try {
+        if (!existsSync(STATE_CACHE_FILE)) return null;
+        const raw = JSON.parse(readFileSync(STATE_CACHE_FILE, 'utf8'));
+        if (!raw || typeof raw.height !== 'number' || !Array.isArray(raw.utxos) || !Array.isArray(raw.addrs)) return null;
+        const utxos = raw.utxos.map((p: any[]) => new UnspentTxOut(p[0], p[1], raw.addrs[p[2]], p[3]));
+        return { height: raw.height, tipHash: raw.tipHash, utxos };
+    } catch {
+        return null;
+    }
+};
+
+const persistStateCache = (): void => {
+    if (blockchain.length === 0) return;
+    writeStateCache(getLatestBlock().index, getLatestBlock().hash, getUnspentTxOuts());
+};
+
+const readTailBlocks = (): Block[] => {
+    if (!existsSync(BLOCKCHAIN_TAIL_FILE)) return [];
+    const blocks: Block[] = [];
+    const lines = readFileSync(BLOCKCHAIN_TAIL_FILE, 'utf8').split('\n');
+    for (const line of lines) {
+        const trimmed = line.trim();
+        if (!trimmed) continue;
+        try {
+            blocks.push(JSON.parse(trimmed));
+        } catch {
+            console.error('Ignoring corrupt tail entry in ' + BLOCKCHAIN_TAIL_FILE);
+            break;
+        }
+    }
+    return blocks;
+};
+
+const appendTailBlock = (block: Block): void => {
+    if (!fs.existsSync(DATA_DIR)) {
+        fs.mkdirSync(DATA_DIR);
+    }
+    fs.appendFileSync(BLOCKCHAIN_TAIL_FILE, JSON.stringify(block) + '\n');
+};
+
+const trimTailFile = (throughHeight: number): void => {
+    if (!existsSync(BLOCKCHAIN_TAIL_FILE)) return;
+    try {
+        const kept: string[] = [];
+        const lines = readFileSync(BLOCKCHAIN_TAIL_FILE, 'utf8').split('\n');
+        for (const line of lines) {
+            const trimmed = line.trim();
+            if (!trimmed) continue;
+            try {
+                const block = JSON.parse(trimmed);
+                if (block.index > throughHeight) {
+                    kept.push(trimmed);
+                }
+            } catch {
+                // A partial final line can happen if the process is killed
+                // mid-append; it is not a durable block and must not be kept.
+            }
+        }
+        if (kept.length === 0) {
+            fs.unlinkSync(BLOCKCHAIN_TAIL_FILE);
+        } else {
+            fs.writeFileSync(BLOCKCHAIN_TAIL_FILE_TMP, kept.join('\n') + '\n');
+            fs.renameSync(BLOCKCHAIN_TAIL_FILE_TMP, BLOCKCHAIN_TAIL_FILE);
+        }
+    } catch (e) {
+        console.log('tail trim failed (non-fatal): ' + (e as any).message);
+    }
+};
 
 const TWO_POW_256 = new BigNumber(2).exponentiatedBy(256);
 
@@ -92,6 +190,28 @@ const initGenesisBlock = async (): Promise<void> => {
                 throw new Error('Blockchain file is empty or invalid');
             }
 
+            // blockchain.json is the last full snapshot. Blocks appended since
+            // that snapshot live in a small JSON-lines tail so the node no
+            // longer has to rewrite hundreds of MB after every block.
+            const baseTip = loadedChain[loadedChain.length - 1];
+            lastSaveHeight = baseTip.index;
+            const tailBlocks = readTailBlocks();
+            let tailApplied = 0;
+            for (const tailBlock of tailBlocks) {
+                if (tailBlock.index <= baseTip.index) {
+                    if (loadedChain[tailBlock.index] && loadedChain[tailBlock.index].hash === tailBlock.hash) {
+                        continue;
+                    }
+                    console.error('Tail block ' + tailBlock.index + ' conflicts with the stored chain; ignoring the rest of the tail');
+                    break;
+                }
+                loadedChain.push(tailBlock);
+                tailApplied++;
+            }
+            if (tailBlocks.length > 0) {
+                console.log('Loaded ' + tailApplied + '/' + tailBlocks.length + ' tail blocks since the last full save');
+            }
+
             // Verify Genesis Block Hash
             const loadedGenesis = loadedChain[0];
             if (loadedGenesis.hash !== GENESIS_BLOCK_HASH) {
@@ -103,6 +223,21 @@ const initGenesisBlock = async (): Promise<void> => {
             let tempUnspentTxOuts: UnspentTxOut[] = [];
             const validatedChain: Block[] = [];
             let healed = false;
+
+            // State cache: blocks up to the cached height were fully validated
+            // in a previous run — their structure is still checked below, but
+            // the expensive transaction replay is skipped.
+            let stateCache = readStateCache();
+            if (stateCache) {
+                const cacheBlock = loadedChain.find((block) => block.index === stateCache.height);
+                if (!cacheBlock || cacheBlock.index !== stateCache.height || cacheBlock.hash !== stateCache.tipHash) {
+                    console.log('State cache does not match stored chain — full replay');
+                    stateCache = null;
+                } else {
+                    console.log('State cache hit at height ' + stateCache.height + ' — skipping tx replay for ' + (stateCache.height + 1) + ' blocks');
+                    tempUnspentTxOuts = stateCache.utxos;
+                }
+            }
 
             for (const block of loadedChain) {
                 const prevBlock = validatedChain[validatedChain.length - 1];
@@ -129,6 +264,11 @@ const initGenesisBlock = async (): Promise<void> => {
                     break;
                 }
 
+                if (stateCache && block.index <= stateCache.height) {
+                    validatedChain.push(block);
+                    continue;
+                }
+
                 try {
                     const retVal = processTransactions(block.data, tempUnspentTxOuts, block.index);
                     if (retVal === null) {
@@ -153,6 +293,7 @@ const initGenesisBlock = async (): Promise<void> => {
             setUnspentTxOuts(tempUnspentTxOuts);
             globalState = new State(unspentTxOuts);
             genesisBlock = blockchain[0];
+            writeStateCache(getLatestBlock().index, getLatestBlock().hash, tempUnspentTxOuts);
             console.log('Blockchain loaded successfully. Height: ' + getLatestBlock().index);
             if (healed) {
                 console.log('Persisting repaired blockchain file...');
@@ -231,15 +372,40 @@ const saveBlockchain = (force: boolean = false): Promise<void> => {
     return result;
 };
 
+const writeChunk = async (writeStream: fs.WriteStream, chunk: string): Promise<void> => {
+    if (writeStream.write(chunk)) {
+        return;
+    }
+    await new Promise<void>((resolve, reject) => {
+        const cleanup = () => {
+            writeStream.removeListener('drain', onDrain);
+            writeStream.removeListener('error', onError);
+        };
+        const onDrain = () => {
+            cleanup();
+            resolve();
+        };
+        const onError = (err: Error) => {
+            cleanup();
+            reject(err);
+        };
+        writeStream.once('drain', onDrain);
+        writeStream.once('error', onError);
+    });
+};
+
 const writeBlockchainFile = async (force: boolean = false) => {
     // Capture the array reference up front: replaceChain may swap `blockchain`
     // mid-write, and iterating the live variable would splice two different
     // chains into the file.
-    const chainToSave = blockchain;
+    const chainToSave = blockchain.slice();
+    const utxosToCache = unspentTxOuts;
     const currentHeight = chainToSave.length > 0 ? chainToSave[chainToSave.length - 1].index : 0;
 
-    // During sync, only save every N blocks to avoid I/O overload
-    if (!force && isSyncing && (currentHeight - lastSaveHeight < BLOCKS_PER_SAVE_DURING_SYNC)) {
+    // Full-chain rewrites cost hundreds of MB of I/O. New blocks are first
+    // appended to the tail journal, so the full file only needs to be
+    // refreshed every N blocks (or explicitly on shutdown/snapshot).
+    if (!force && (currentHeight - lastSaveHeight < BLOCKS_PER_SAVE_DURING_SYNC)) {
         return;
     }
 
@@ -262,6 +428,10 @@ const writeBlockchainFile = async (force: boolean = false) => {
                     if (fs.existsSync(BLOCKCHAIN_FILE_TMP)) {
                         fs.renameSync(BLOCKCHAIN_FILE_TMP, BLOCKCHAIN_FILE);
                         lastSaveHeight = currentHeight;
+                        trimTailFile(currentHeight);
+                        if (chainToSave.length > 0) {
+                            writeStateCache(currentHeight, chainToSave[chainToSave.length - 1].hash, utxosToCache);
+                        }
                         // console.log(`Blockchain saved at height ${currentHeight} (RAM-safe streaming)`);
                     }
                     resolve();
@@ -271,7 +441,7 @@ const writeBlockchainFile = async (force: boolean = false) => {
                 }
             });
 
-            writeStream.write('[');
+            await writeChunk(writeStream, '[');
             for (let i = 0; i < chainToSave.length; i++) {
                 // Yield to event loop every 500 blocks to prevent blocking the API
                 if (i > 0 && i % 500 === 0) {
@@ -279,12 +449,12 @@ const writeBlockchainFile = async (force: boolean = false) => {
                 }
                 
                 // Stringify individual blocks only, which is fast and small
-                writeStream.write(JSON.stringify(chainToSave[i]));
+                await writeChunk(writeStream, JSON.stringify(chainToSave[i]));
                 if (i < chainToSave.length - 1) {
-                    writeStream.write(',');
+                    await writeChunk(writeStream, ',');
                 }
             }
-            writeStream.write(']');
+            await writeChunk(writeStream, ']');
             writeStream.end();
 
         } catch (e) {
@@ -470,7 +640,9 @@ const calculateHashForBlock = (block: Block): string =>
 
 const calculateHash = (index: number, previousHash: string, timestamp: number, merkleRoot: string,
     difficulty: number, minterBalance: number, minterAddress: string): string =>
-    CryptoJS.SHA256(index + previousHash + timestamp + merkleRoot + difficulty + minterBalance + minterAddress).toString();
+    crypto.createHash('sha256')
+        .update(index + previousHash + timestamp + merkleRoot + difficulty + minterBalance + minterAddress, 'utf8')
+        .digest('hex');
 
 const isValidBlockStructure = (block: Block): boolean => {
     return typeof block.index === 'number'
@@ -569,7 +741,7 @@ const isBlockStakingValid = (prevhash: string, address: string, timestamp: numbe
     }
 
     const balanceOverDifficulty = TWO_POW_256.times(balance).dividedBy(difficulty);
-    const stakingHash: string = CryptoJS.SHA256(prevhash + address + timestamp).toString();
+    const stakingHash: string = crypto.createHash('sha256').update(prevhash + address + timestamp, 'utf8').digest('hex');
     const decimalStakingHash = new BigNumber(stakingHash, 16);
     const difference = balanceOverDifficulty.minus(decimalStakingHash).toNumber();
 
@@ -672,10 +844,14 @@ const appendBlockToChain = async (newBlock: Block): Promise<boolean> => {
                 return false;
             }
 
+            appendTailBlock(newBlock);
             blockchain.push(newBlock);
             setUnspentTxOuts(retVal);
             updateTransactionPool(unspentTxOuts);
             await saveBlockchain();
+            if (newBlock.index % 25 === 0 || !existsSync(STATE_CACHE_FILE)) {
+                writeStateCache(newBlock.index, newBlock.hash, getUnspentTxOuts());
+            }
             return true;
         } catch (e) {
             console.log('block execution failed', e);
@@ -766,5 +942,5 @@ export {
     getBlocks,
     getTotalSupply, getAllBalances,
     getSyncStatus, setIsSyncing,
-    saveBlockchain
+    saveBlockchain, persistStateCache
 };

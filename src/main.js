@@ -405,6 +405,25 @@ const initQuantum = async () => {
         (0, p2p_1.connectToPeers)(peer);
     });
     console.log('Quantix post-quantum cryptography initialized');
+    // Docker stop/restart sends SIGTERM. Blocks are already durable in the
+    // tail journal; only the small UTXO cache needs to be refreshed here.
+    // Avoid rewriting the 300 MB chain file on every container stop.
+    let shutdownStarted = false;
+    const gracefulShutdown = (signal) => {
+        if (shutdownStarted)
+            return;
+        shutdownStarted = true;
+        console.log(`${signal} received — persisting state cache before shutdown`);
+        try {
+            (0, blockchain_1.persistStateCache)();
+        }
+        catch (e) {
+            console.error('Failed to persist state cache on shutdown:', e);
+        }
+        process.exit(0);
+    };
+    process.on('SIGTERM', () => gracefulShutdown('SIGTERM'));
+    process.on('SIGINT', () => gracefulShutdown('SIGINT'));
 };
 initQuantum().catch((error) => {
     console.error('Failed to initialize Quantix core:', error);

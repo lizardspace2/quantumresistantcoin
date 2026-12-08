@@ -130,6 +130,12 @@ const initWallet = () => {
     if ((0, fs_1.existsSync)(privateKeyFile)) {
         return;
     }
+    if (!(0, fs_1.existsSync)('node')) {
+        (0, fs_1.mkdirSync)('node');
+    }
+    if (!(0, fs_1.existsSync)('node/wallet')) {
+        (0, fs_1.mkdirSync)('node/wallet');
+    }
     const seed = new Uint8Array(crypto.randomBytes(32));
     const seedHex = buf2hex(seed);
     const keyObj = { privateKey: seedHex };

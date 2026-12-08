@@ -1,4 +1,4 @@
-import * as CryptoJS from 'crypto-js';
+import * as crypto from 'crypto';
 import { Transaction } from './transaction';
 
 const getMerkleRoot = (transactions: Transaction[]): string => {
@@ -20,7 +20,7 @@ const getMerkleRootRecursive = (layer: string[]): string => {
     for (let i = 0; i < layer.length; i += 2) {
         const left = layer[i];
         const right = (i + 1 < layer.length) ? layer[i + 1] : left;
-        const hash = CryptoJS.SHA256(left + right).toString();
+        const hash = crypto.createHash('sha256').update(left + right, 'utf8').digest('hex');
         newLayer.push(hash);
     }
     return getMerkleRootRecursive(newLayer);

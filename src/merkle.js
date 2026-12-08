@@ -24,7 +24,7 @@ var __importStar = (this && this.__importStar) || function (mod) {
 };
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.getMerkleRoot = void 0;
-const CryptoJS = __importStar(require("crypto-js"));
+const crypto = __importStar(require("crypto"));
 const getMerkleRoot = (transactions) => {
     const count = transactions.length;
     if (count === 0) {
@@ -43,7 +43,7 @@ const getMerkleRootRecursive = (layer) => {
     for (let i = 0; i < layer.length; i += 2) {
         const left = layer[i];
         const right = (i + 1 < layer.length) ? layer[i + 1] : left;
-        const hash = CryptoJS.SHA256(left + right).toString();
+        const hash = crypto.createHash('sha256').update(left + right, 'utf8').digest('hex');
         newLayer.push(hash);
     }
     return getMerkleRootRecursive(newLayer);

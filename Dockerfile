@@ -17,4 +17,4 @@ RUN npm run compile
 EXPOSE 3001
 EXPOSE 6001
 
-CMD ["npm", "start"]
+CMD ["node", "src/main.js"]

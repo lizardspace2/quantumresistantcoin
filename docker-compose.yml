@@ -7,11 +7,11 @@ services:
     deploy:
       resources:
         limits:
-          # Kept well under the 4G WSL VM so a runaway node is OOM-killed and
+          # Kept well under the WSL VM so a runaway node is OOM-killed and
           # cleanly restarted instead of starving the kernel into ENOMEM and
           # leaving a zombie process whose HTTP listener is dead.
-          cpus: '4.0'
-          memory: 1800M
+          cpus: '2.0'
+          memory: 1100M
     logging:
       driver: json-file
       options:
@@ -29,6 +29,12 @@ services:
     volumes:
       - ./data:/app/data
       - ./node/wallet:/app/node/wallet
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:3001/info"]
+      interval: 15s
+      timeout: 5s
+      retries: 20
+      start_period: 120s
     networks:
       - quantix-universal-net
 
@@ -40,8 +46,8 @@ services:
     deploy:
       resources:
         limits:
-          cpus: '2.0'
-          memory: 1200M
+          cpus: '1.5'
+          memory: 900M
     logging:
       driver: json-file
       options:
@@ -60,9 +66,12 @@ services:
     networks:
       - quantix-universal-net
     depends_on:
-      - master-node
+      master-node:
+        condition: service_healthy
 
   standard-node:
+    profiles:
+      - standard
     build: .
     container_name: quantix-standard
     restart: always
@@ -70,8 +79,8 @@ services:
     deploy:
       resources:
         limits:
-          cpus: '2.0'
-          memory: 1200M
+          cpus: '1.0'
+          memory: 768M
     logging:
       driver: json-file
       options:
@@ -94,7 +103,8 @@ services:
     networks:
       - quantix-universal-net
     depends_on:
-      - master-node
+      master-node:
+        condition: service_healthy
 
   cloudflared:
     image: cloudflare/cloudflared:latest

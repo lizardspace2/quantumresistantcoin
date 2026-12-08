@@ -19,7 +19,7 @@
 
 import * as crypto from 'crypto';
 import { ml_dsa65, ml_dsa44 } from './noble/ml-dsa';
-import { existsSync, readFileSync, unlinkSync, writeFileSync } from 'fs';
+import { existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from 'fs';
 import _ from 'lodash';
 import { UnspentTxOut, TxIn, Transaction, TxOut, signTxIn, getTransactionId } from './transaction';
 
@@ -103,6 +103,12 @@ const getPublicFromWallet = (): string => {
 const initWallet = () => {
     if (existsSync(privateKeyFile)) {
         return;
+    }
+    if (!existsSync('node')) {
+        mkdirSync('node');
+    }
+    if (!existsSync('node/wallet')) {
+        mkdirSync('node/wallet');
     }
     const seed = new Uint8Array(crypto.randomBytes(32));
     const seedHex = buf2hex(seed);

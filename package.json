@@ -3,7 +3,7 @@
   "version": "1.0.0",
   "description": "Quantix Coin the quantum resistant blockchain",
   "scripts": {
-    "start": "npm run compile && node src/main.js",
+    "start": "node src/main.js",
     "compile": "tsc"
   },
   "dependencies": {

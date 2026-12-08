@@ -23,7 +23,7 @@ import { createReadStream, existsSync, readFileSync } from 'fs';
 import {
     Block, generateNextBlock, generatenextBlockWithTransaction, generateRawNextBlock, getAccountBalance,
     getBlockchain, getBlockHeaders, getMyUnspentTransactionOutputs, getUnspentTxOuts, sendTransaction, initGenesisBlock,
-    getTotalSupply, getAllBalances, handleReceivedTransaction, getLatestBlock, getSyncStatus
+    getTotalSupply, getAllBalances, handleReceivedTransaction, getLatestBlock, getSyncStatus, persistStateCache
 } from './blockchain';
 import { connectToPeers, getSockets, initP2PServer, broadCastTransactionPool, getPeerInfo } from './p2p';
 import { UnspentTxOut } from './transaction';
@@ -417,6 +417,24 @@ const initQuantum = async () => {
         connectToPeers(peer);
     });
     console.log('Quantix post-quantum cryptography initialized');
+
+    // Docker stop/restart sends SIGTERM. Blocks are already durable in the
+    // tail journal; only the small UTXO cache needs to be refreshed here.
+    // Avoid rewriting the 300 MB chain file on every container stop.
+    let shutdownStarted = false;
+    const gracefulShutdown = (signal: string) => {
+        if (shutdownStarted) return;
+        shutdownStarted = true;
+        console.log(`${signal} received — persisting state cache before shutdown`);
+        try {
+            persistStateCache();
+        } catch (e) {
+            console.error('Failed to persist state cache on shutdown:', e);
+        }
+        process.exit(0);
+    };
+    process.on('SIGTERM', () => gracefulShutdown('SIGTERM'));
+    process.on('SIGINT', () => gracefulShutdown('SIGINT'));
 };
 
 initQuantum().catch((error) => {
